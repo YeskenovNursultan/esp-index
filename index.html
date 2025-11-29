@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+<title>ESP Контроль</title>
+<style>
+  :root{
+    --bg:#0f1724;
+    --card:#0b1320;
+    --accent:#3fb0ff;
+    --muted:#98a0b3;
+    --ok:#2ecc71;
+    --bad:#ff6b6b;
+    --glass: rgba(255,255,255,0.03);
+  }
+  html,body{height:100%;margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial;}
+  body{background:linear-gradient(180deg,#071026 0%, #081428 100%); color:#e6eefc; display:flex; align-items:center; justify-content:center; padding:18px;}
+  .wrap{width:100%; max-width:420px;}
+  .header{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+  .title{font-size:20px;font-weight:700}
+  .sub{font-size:13px;color:var(--muted)}
+  .card{background:var(--card); border-radius:14px; padding:18px; box-shadow: 0 6px 18px rgba(2,6,23,0.6); margin-bottom:12px}
+  .big{font-size:44px; font-weight:700; margin:4px 0}
+  .small{font-size:14px;color:var(--muted)}
+  .row{display:flex;gap:10px;align-items:center}
+  .btn{flex:1;padding:14px;border-radius:12px;border:0;font-size:16px;font-weight:700;cursor:pointer}
+  .btn-on{background:linear-gradient(90deg,var(--accent),#2aa0ff); color:#042235}
+  .btn-off{background:#1f2937;color:#e6eefc}
+  .btn-ghost{background:transparent;border:1px solid rgba(255,255,255,0.06); color:var(--muted)}
+  .status-badge{display:inline-flex;align-items:center;gap:8px;padding:8px 12px;border-radius:999px;background:var(--glass);font-weight:700}
+  .dot{width:10px;height:10px;border-radius:50%}
+  .dot-ok{background:var(--ok)} .dot-bad{background:var(--bad)}
+  .footer{margin-top:8px;text-align:center;color:var(--muted);font-size:13px}
+  /* big touch targets on phones */
+  @media (max-width:420px){
+    .btn{padding:16px;font-size:18px;border-radius:14px}
+    .big{font-size:40px}
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <div class="title">ESP Контроль</div>
+        <div class="sub">Температура и реле</div>
+      </div>
+      <div id="conn" class="status-badge"><span id="connDot" class="dot dot-bad"></span><span id="connText">offline</span></div>
+    </div>
+
+    <div class="card">
+      <div class="small">Температура</div>
+      <div id="temp" class="big">— °C</div>
+      <div style="height:8px;"></div>
+      <div class="small">Состояние реле</div>
+      <div style="margin-top:8px;">
+        <span id="relayBadge" class="status-badge"><span id="relayDot" class="dot"></span><span id="relayText">—</span></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="margin-bottom:10px">
+        <button id="onBtn" class="btn btn-on">Включить</button>
+        <button id="offBtn" class="btn btn-off">Выключить</button>
+      </div>
+      <div class="row">
+        <button id="refreshBtn" class="btn btn-ghost">Обновить статус</button>
+      </div>
+    </div>
+
+    <div class="footer">Подключается к: <strong>http://93.170.212.194:8006</strong></div>
+  </div>
+
+<script>
+(function(){
+  // Fixed addresses
+  const HTTP_ROOT = "http://93.170.212.194:8006";
+  const WS_URL = "ws://93.170.212.194:8006";
+
+  // Elements
+  const connDot = document.getElementById("connDot");
+  const connText = document.getElementById("connText");
+  const tempEl = document.getElementById("temp");
+  const relayDot = document.getElementById("relayDot");
+  const relayText = document.getElementById("relayText");
+  const onBtn = document.getElementById("onBtn");
+  const offBtn = document.getElementById("offBtn");
+  const refreshBtn = document.getElementById("refreshBtn");
+
+  // WebSocket with auto-reconnect
+  let ws = null;
+  let reconnectDelay = 1000;
+  let manualClose = false;
+
+  function setConn(online){
+    if(online){
+      connDot.classList.remove("dot-bad");
+      connDot.classList.add("dot-ok");
+      connText.textContent = "online";
+    } else {
+      connDot.classList.remove("dot-ok");
+      connDot.classList.add("dot-bad");
+      connText.textContent = "offline";
+    }
+  }
+
+  function setRelay(state){
+    if(state === 1){
+      relayDot.classList.remove("dot-bad");
+      relayDot.classList.add("dot-ok");
+      relayText.textContent = "ON";
+    } else if(state === 0){
+      relayDot.classList.remove("dot-ok");
+      relayDot.classList.add("dot-bad");
+      relayText.textContent = "OFF";
+    } else {
+      relayDot.classList.remove("dot-ok");
+      relayDot.classList.add("dot-bad");
+      relayText.textContent = "—";
+    }
+  }
+
+
+  function setTemp(val){
+    if(val === null || val === undefined || isNaN(val)){
+      tempEl.textContent = "— °C";
+    } else {
+      tempEl.textContent = `${Number(val).toFixed(1)} °C`;
+    }
+  }
+
+  function connect(){
+    manualClose = false;
+    try {
+      ws = new WebSocket(WS_URL);
+    } catch(e){
+      // cannot create socket
+      setConn(false);
+      scheduleReconnect();
+      return;
+    }
+
+    ws.onopen = () => {
+      setConn(true);
+      reconnectDelay = 1000;
+      // ask server to send current status (optional command - server may support)
+      try { ws.send(JSON.stringify({sender:"user", cmd:"get_status"})); } catch(e){}
+    };
+
+    ws.onmessage = (ev) => {
+      // Expect server message like: { sender:"server", temp:22.5, relay_status:0 }
+      let data;
+      try { data = JSON.parse(ev.data); } catch(e){ return; }
+      if(typeof data === "object" && data !== null){
+        if("temp" in data) setTemp(data.temp);
+        if("relay_status" in data) setRelay(Number(data.relay_status));
+        // compatibility: some servers may send {temp:..., relay:...}
+        if("relay" in data && !("relay_status" in data)) setRelay(Number(data.relay));
+      }
+    };
+
+    ws.onerror = () => {
+      setConn(false);
+    };
+
+    ws.onclose = () => {
+      setConn(false);
+      if(!manualClose) scheduleReconnect();
+    };
+  }
+
+  function scheduleReconnect(){
+    // exponential backoff
+    setTimeout(() => {
+      reconnectDelay = Math.min(30000, Math.floor(reconnectDelay * 1.8));
+      connect();
+    }, reconnectDelay);
+  }
+
+  function sendRelay(val){
+    if(!ws || ws.readyState !== WebSocket.OPEN) return;
+    const msg = { sender: "user", relay: val };
+    ws.send(JSON.stringify(msg));
+    // optimistic UI update
+    setRelay(val);
+  }
+
+  onBtn.addEventListener("click", ()=> sendRelay(1));
+  offBtn.addEventListener("click", ()=> sendRelay(0));
+  refreshBtn.addEventListener("click", ()=> {
+    if(ws && ws.readyState === WebSocket.OPEN){
+      try { ws.send(JSON.stringify({sender:"user", cmd:"get_status"})); } catch(e){}
+    }
+  });
+
+  // initialize UI
+  setConn(false);
+  setRelay(null);
+  setTemp(null);
+
+  // start
+  connect();
+
+  // expose for WebView back button handling if needed
+  window.app = {
+    closeSocket: () => { manualClose = true; if(ws) ws.close(); }
+  };
+})();
+</script>
+</body>
+</html>
